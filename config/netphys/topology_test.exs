@@ -13,8 +13,13 @@ defmodule LocalFoundationDBTopologyTest do
       assert spec["processCounts"] == %{"storage" => count, "log" => -1, "stateless" => -1}
       assert spec["databaseConfiguration"]["redundancy_mode"] == redundancy
       assert spec["storageServersPerPod"] == 1
+      assert cluster["metadata"]["namespace"] == "hidama-fdb-local"
 
       pod = spec["processes"]["general"]["podTemplate"]["spec"]
+      assert Enum.map(pod["containers"], & &1["name"]) == [
+               "foundationdb",
+               "foundationdb-kubernetes-sidecar"
+             ]
 
       [constraint] =
         pod["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]

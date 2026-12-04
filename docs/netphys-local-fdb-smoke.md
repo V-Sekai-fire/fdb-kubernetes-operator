@@ -57,13 +57,14 @@ resources before applying anything to a shared cluster.
 "$K" --context docker-desktop -n hidama-fdb-local rollout status deployment/fdb-kubernetes-operator-controller-manager
 ```
 
-Create either or both independent test clusters from the same count parameter:
+Choose a count from 1 through 6 and a fresh cluster name for each smoke run.
+Do not change the count on an existing cluster; scale-down can delete its PVCs.
 
 ```sh
 ERL_FLAGS='+S 2:2' elixir config/netphys/topology_test.exs
-ERL_FLAGS='+S 2:2' elixir config/netphys/topology.exs 1 netphys-local |
-  "$K" --context docker-desktop create -f -
-ERL_FLAGS='+S 2:2' elixir config/netphys/topology.exs 6 netphys-six |
+COUNT=6
+NAME="netphys-local-${COUNT}"
+ERL_FLAGS='+S 2:2' elixir config/netphys/topology.exs "$COUNT" "$NAME" |
   "$K" --context docker-desktop create -f -
 "$K" --context docker-desktop -n hidama-fdb-local get foundationdbclusters
 "$K" --context docker-desktop -n hidama-fdb-local get pods -o wide
