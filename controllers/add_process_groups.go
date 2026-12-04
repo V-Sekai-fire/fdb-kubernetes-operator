@@ -64,8 +64,34 @@ func (a addProcessGroups) reconcile(
 		logger.Error(getLocalitiesErr, "Error getting exclusion list")
 	}
 
+	retainPVCs, err := retainPVCsOnRemoval(cluster)
+	if err != nil {
+		return &requeue{curError: err}
+	}
+	var retained map[fdbv1beta2.ProcessClass][]fdbv1beta2.ProcessGroupID
+	pendingRetention := make(map[fdbv1beta2.ProcessClass]bool)
+	for _, processGroup := range cluster.Status.ProcessGroups {
+		if processGroup.IsMarkedForRemoval() &&
+			processGroup.GetCondition(fdbv1beta2.RetainPVCOnShrink) != nil {
+			pendingRetention[processGroup.ProcessClass] = true
+		}
+	}
+	for _, processClass := range fdbv1beta2.ProcessClasses {
+		if pendingRetention[processClass] || max(desiredCounts[processClass], 0) <= processCounts[processClass] {
+			continue
+		}
+		retained, err = retainedProcessGroups(ctx, r, cluster, processGroupIDs, exclusions, retainPVCs, getLocalitiesErr)
+		if err != nil {
+			return &requeue{curError: err, delayedRequeue: true}
+		}
+		break
+	}
+
 	hasNewProcessGroups := false
 	for _, processClass := range fdbv1beta2.ProcessClasses {
+		if pendingRetention[processClass] {
+			continue
+		}
 		desiredCount := max(desiredCounts[processClass], 0)
 		newCount := desiredCount - processCounts[processClass]
 		if newCount <= 0 {
@@ -96,11 +122,17 @@ func (a addProcessGroups) reconcile(
 			fmt.Sprintf("Adding %d %s processes", newCount, processClass),
 		)
 		for range newCount {
-			processGroupID := cluster.GetNextRandomProcessGroupIDWithExclusions(
-				processClass,
-				processGroupIDs[processClass],
-				exclusions,
-			)
+			var processGroupID fdbv1beta2.ProcessGroupID
+			if len(retained[processClass]) > 0 {
+				processGroupID = retained[processClass][0]
+				retained[processClass] = retained[processClass][1:]
+			} else {
+				processGroupID = cluster.GetNextRandomProcessGroupIDWithExclusions(
+					processClass,
+					processGroupIDs[processClass],
+					exclusions,
+				)
+			}
 			logger.Info(
 				"Adding new Process Group to cluster",
 				"processClass",

@@ -42,6 +42,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
@@ -211,12 +212,17 @@ func removeProcessGroup(
 ) error {
 	podName := processGroup.GetPodName(cluster)
 	var deletionError error
+	retainPVCs, err := retainProcessGroupPVC(ctx, r, cluster, processGroup)
+	if err != nil {
+		return err
+	}
 
 	pod, err := r.PodLifecycleManager.GetPod(ctx, r, cluster, podName)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return err
 	}
 
+	podExists := err == nil
 	if err == nil {
 		value, ok := pod.Annotations[fdbv1beta2.IsolateProcessGroupAnnotation]
 		if ok {
@@ -229,7 +235,7 @@ func removeProcessGroup(
 			}
 		}
 
-		if pod.DeletionTimestamp.IsZero() {
+		if !retainPVCs && pod.DeletionTimestamp.IsZero() {
 			err = r.PodLifecycleManager.DeletePod(ctx, r, pod)
 			if err != nil {
 				deletionError = fmt.Errorf("could not delete Pod: %w", err)
@@ -247,17 +253,56 @@ func removeProcessGroup(
 		return err
 	}
 	if len(pvcs.Items) == 1 && pvcs.Items[0].DeletionTimestamp.IsZero() {
-		logr.FromContextOrDiscard(ctx).Info("Deleting pvc", "name", pvcs.Items[0].Name)
-		err = r.Delete(ctx, &pvcs.Items[0])
-		if err != nil {
-			deletionError = errors.Join(deletionError, fmt.Errorf("could not delete PVC: %w", err))
+		if retainPVCs {
+			pvc := &pvcs.Items[0]
+			if err = validateRetainedPVCIdentity(cluster, pvc); err != nil {
+				return fmt.Errorf("could not retain PVC identity: %w", err)
+			}
+			if pvc.Annotations == nil {
+				pvc.Annotations = map[string]string{}
+			}
+			state := quarantinedPVC
+			if processGroup.GetCondition(fdbv1beta2.RetainPVCOnShrink) != nil {
+				state = retainedPVC
+			}
+			changed := controllerutil.AddFinalizer(pvc, retainedPVCFinalizer)
+			if pvc.Annotations[pvcRetentionStateAnnotation] != state {
+				pvc.Annotations[pvcRetentionStateAnnotation] = state
+				changed = true
+			}
+			if changed {
+				if err = r.Update(ctx, pvc); err != nil {
+					deletionError = errors.Join(deletionError, fmt.Errorf("could not retain PVC: %w", err))
+				}
+			}
+			if deletionError == nil {
+				if err = recordRetainedPVC(ctx, r, cluster, processGroup, pvc); err != nil {
+					return fmt.Errorf("could not record PVC identity: %w", err)
+				}
+			}
+		} else {
+			logr.FromContextOrDiscard(ctx).Info("Deleting pvc", "name", pvcs.Items[0].Name)
+			err = r.Delete(ctx, &pvcs.Items[0])
+			if err != nil {
+				deletionError = errors.Join(deletionError, fmt.Errorf("could not delete PVC: %w", err))
+			}
 		}
+	} else if len(pvcs.Items) == 0 && retainPVCs && processGroup.ProcessClass.IsStateful() {
+		return fmt.Errorf("PVC for retained process group %s is missing", processGroup.ProcessGroupID)
+	} else if len(pvcs.Items) == 1 && retainPVCs && !pvcs.Items[0].DeletionTimestamp.IsZero() {
+		return fmt.Errorf("PVC %s is already being deleted and cannot be retained", pvcs.Items[0].Name)
 	} else if len(pvcs.Items) > 1 {
 		return fmt.Errorf(
 			"multiple PVCs found for cluster %s, processGroupID %s",
 			cluster.Name,
 			processGroup.ProcessGroupID,
 		)
+	}
+
+	if retainPVCs && deletionError == nil && podExists && pod.DeletionTimestamp.IsZero() {
+		if err = r.PodLifecycleManager.DeletePod(ctx, r, pod); err != nil {
+			deletionError = fmt.Errorf("could not delete Pod: %w", err)
+		}
 	}
 
 	service := &corev1.Service{}
@@ -287,6 +332,10 @@ func confirmRemoval(
 	processGroup *fdbv1beta2.ProcessGroupStatus,
 ) (bool, error) {
 	canBeIncluded := true
+	retainPVCs, err := retainProcessGroupPVC(ctx, r, cluster, processGroup)
+	if err != nil {
+		return false, err
+	}
 
 	podName := processGroup.GetPodName(cluster)
 	pod, err := r.PodLifecycleManager.GetPod(ctx, r, cluster, podName)
@@ -322,7 +371,29 @@ func confirmRemoval(
 		return false, err
 	}
 
+	if k8serrors.IsNotFound(err) && retainPVCs && processGroup.ProcessClass.IsStateful() {
+		return false, fmt.Errorf("PVC for retained process group %s is missing", processGroup.ProcessGroupID)
+	}
 	if err == nil {
+		if retainPVCs {
+			expectedState := quarantinedPVC
+			if processGroup.GetCondition(fdbv1beta2.RetainPVCOnShrink) != nil {
+				expectedState = retainedPVC
+			}
+			registry, err := retainedPVCRegistry(ctx, r, cluster)
+			if err != nil {
+				return false, err
+			}
+			if err := validateRecordedPVC(registry, cluster, processGroup.ProcessGroupID, pvc); err != nil {
+				return false, err
+			}
+			if pvc.Annotations[pvcRetentionStateAnnotation] != expectedState {
+				return false, fmt.Errorf("PVC %s has not been marked %s", pvc.Name, expectedState)
+			}
+			pvc = nil
+		}
+	}
+	if err == nil && pvc != nil {
 		if pvc.DeletionTimestamp.IsZero() {
 			logger.Info(
 				"Waiting for process group to get torn down",

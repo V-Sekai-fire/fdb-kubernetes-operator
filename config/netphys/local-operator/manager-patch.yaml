@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fdb-kubernetes-operator-controller-manager
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: foundationdb-kubernetes-init-8-0
+          image: foundationdb/fdb-kubernetes-monitor:8.0.1
+          args:
+            - --copy-library
+            - "8.0"
+            - --copy-binary
+            - fdbcli
+            - --output-dir
+            - /var/output-files
+            - --mode
+            - init
+          volumeMounts:
+            - name: fdb-binaries
+              mountPath: /var/output-files
