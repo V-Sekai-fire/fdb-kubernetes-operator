@@ -1147,6 +1147,10 @@ func refreshProcessGroupStatus(
 	}
 
 	for _, pvc := range pvcs.Items {
+		if pvc.Annotations[pvcRetentionStateAnnotation] == retainedPVC ||
+			pvc.Annotations[pvcRetentionStateAnnotation] == quarantinedPVC {
+			continue
+		}
 		processGroupID := fdbv1beta2.ProcessGroupID(pvc.Labels[cluster.GetProcessGroupIDLabel()])
 		if _, ok := knownProcessGroups[processGroupID]; ok {
 			continue

@@ -518,7 +518,8 @@ func (processGroupStatus *ProcessGroupStatus) SetExclude() {
 	// groups marked as removal. If the ResourcesTerminating condition is already set we are not removing it.
 	newConditions := make([]*ProcessGroupCondition, 0, 1)
 	for _, condition := range processGroupStatus.ProcessGroupConditions {
-		if condition.ProcessGroupConditionType != ResourcesTerminating {
+		if condition.ProcessGroupConditionType != ResourcesTerminating &&
+			condition.ProcessGroupConditionType != RetainPVCOnShrink {
 			continue
 		}
 
@@ -1099,6 +1100,8 @@ const (
 	// ResourcesTerminating represents a process group whose resources are being
 	// terminated.
 	ResourcesTerminating ProcessGroupConditionType = "ResourcesTerminating"
+	// RetainPVCOnShrink records that a shrink should preserve the process group's PVC.
+	RetainPVCOnShrink ProcessGroupConditionType = "RetainPVCOnShrink"
 	// SidecarUnreachable represents a process group where the sidecar is not reachable
 	// because of networking or TLS issues.
 	SidecarUnreachable ProcessGroupConditionType = "SidecarUnreachable"

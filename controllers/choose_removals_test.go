@@ -91,6 +91,22 @@ var _ = Describe("choose_removals", func() {
 			cluster.Spec.ProcessCounts.Storage = 3
 		})
 
+		Context("with retained shrink volumes enabled", func() {
+			BeforeEach(func() {
+				cluster.Annotations = map[string]string{retainPVCsAnnotation: "true"}
+				Expect(k8sClient.Update(context.Background(), cluster)).To(Succeed())
+			})
+
+			It("records shrink intent on the selected group", func() {
+				Expect(removals).To(HaveLen(1))
+				for _, group := range cluster.Status.ProcessGroups {
+					if group.ProcessGroupID == removals[0] {
+						Expect(group.GetCondition(fdbv1beta2.RetainPVCOnShrink)).NotTo(BeNil())
+					}
+				}
+			})
+		})
+
 		It("should not requeue", func() {
 			Expect(requeue).To(BeNil())
 		})

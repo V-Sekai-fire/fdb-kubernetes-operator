@@ -45,6 +45,10 @@ func (c chooseRemovals) reconcile(
 	logger logr.Logger,
 ) *requeue {
 	hasNewRemovals := false
+	retainPVCs, err := retainPVCsOnRemoval(cluster)
+	if err != nil {
+		return &requeue{curError: err}
+	}
 
 	var removals = make(map[fdbv1beta2.ProcessGroupID]bool)
 	for _, processGroup := range cluster.Status.ProcessGroups {
@@ -91,6 +95,7 @@ func (c chooseRemovals) reconcile(
 	}
 
 	remainingProcessMap := make(map[string]bool, len(cluster.Status.ProcessGroups))
+	shrinkingClasses := make(map[fdbv1beta2.ProcessClass]bool)
 
 	for _, processClass := range fdbv1beta2.ProcessClasses {
 		desiredCount := desiredCounts[processClass]
@@ -111,6 +116,7 @@ func (c chooseRemovals) reconcile(
 		}
 
 		if excessCount > 0 {
+			shrinkingClasses[processClass] = true
 			r.Recorder.Event(
 				cluster,
 				corev1.EventTypeNormal,
@@ -148,6 +154,11 @@ func (c chooseRemovals) reconcile(
 	if hasNewRemovals {
 		for _, processGroup := range cluster.Status.ProcessGroups {
 			if !remainingProcessMap[string(processGroup.ProcessGroupID)] {
+				_, foundInStatus := localityMap[string(processGroup.ProcessGroupID)]
+				if retainPVCs && shrinkingClasses[processGroup.ProcessClass] && foundInStatus &&
+					!processGroup.IsMarkedForRemoval() && processGroup.ProcessClass.IsStateful() {
+					processGroup.UpdateCondition(fdbv1beta2.RetainPVCOnShrink, true)
+				}
 				processGroup.MarkForRemoval()
 			}
 		}

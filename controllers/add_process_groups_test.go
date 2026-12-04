@@ -29,6 +29,8 @@ import (
 	"github.com/FoundationDB/fdb-kubernetes-operator/v2/pkg/fdbadminclient/mock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 var _ = Describe("add_process_groups", func() {
@@ -166,6 +168,36 @@ var _ = Describe("add_process_groups", func() {
 		BeforeEach(func() {
 			cluster.Spec.ProcessCounts.Storage += 2
 			Expect(k8sClient.Update(context.Background(), cluster)).To(Succeed())
+		})
+
+		Context("with a retained storage claim", func() {
+			var retainedID fdbv1beta2.ProcessGroupID
+
+			BeforeEach(func() {
+				cluster.Annotations = map[string]string{retainPVCsAnnotation: "true"}
+				cluster.Spec.ProcessCounts.Storage++
+				Expect(k8sClient.Update(context.Background(), cluster)).To(Succeed())
+				_, retainedID = cluster.GetProcessGroupID(fdbv1beta2.ProcessClassStorage, 99999)
+				group := fdbv1beta2.NewProcessGroupStatus(retainedID, fdbv1beta2.ProcessClassStorage, nil)
+				pvc, err := internal.GetPvc(cluster, group)
+				Expect(err).NotTo(HaveOccurred())
+				pvc.Annotations[pvcRetentionStateAnnotation] = retainedPVC
+				pvc.OwnerReferences = []metav1.OwnerReference{
+					*metav1.NewControllerRef(cluster, fdbv1beta2.SchemeGroupVersion.WithKind("FoundationDBCluster")),
+				}
+				pvc.Status.Phase = corev1.ClaimBound
+				Expect(k8sClient.Create(context.Background(), pvc)).To(Succeed())
+			})
+
+			It("reuses the retained process group rather than assigning a random ID", func() {
+				var found bool
+				for _, group := range cluster.Status.ProcessGroups {
+					if group.ProcessGroupID == retainedID {
+						found = true
+					}
+				}
+				Expect(found).To(BeTrue())
+			})
 		})
 
 		It("should not requeue", func() {

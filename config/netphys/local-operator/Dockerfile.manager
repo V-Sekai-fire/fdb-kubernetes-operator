@@ -1,0 +1,3 @@
+ARG BASE_IMAGE=foundationdb/fdb-kubernetes-operator:v2.40.0
+FROM ${BASE_IMAGE}
+COPY --chown=4059:4059 manager /manager
