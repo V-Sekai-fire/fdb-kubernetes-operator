@@ -33,7 +33,7 @@ defmodule LocalFoundationDBTopologyTest do
     end
   end
 
-  test "rejects missing and invalid counts" do
+  test "rejects a missing count and invalid inputs" do
     for arguments <- [[], ["0"], ["7"], ["1x"], ["1", "BAD"], ["1", "a", "b"]] do
       {_output, status} = System.cmd("elixir", [@script | arguments], stderr_to_stdout: true)
       assert status == 2

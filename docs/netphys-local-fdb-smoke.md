@@ -57,8 +57,9 @@ resources before applying anything to a shared cluster.
 "$K" --context docker-desktop -n hidama-fdb-local rollout status deployment/fdb-kubernetes-operator-controller-manager
 ```
 
-Choose a count from 1 through 6 and a fresh cluster name for each smoke run.
-Do not change the count on an existing cluster; scale-down can delete its PVCs.
+A node count is required; there is no default. Choose a count from 1 through 6
+and a fresh cluster name for each smoke run. Do not change the count on an
+existing cluster; scale-down can delete its PVCs.
 
 ```sh
 ERL_FLAGS='+S 2:2' elixir config/netphys/topology_test.exs
