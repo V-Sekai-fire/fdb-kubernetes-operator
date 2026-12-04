@@ -181,12 +181,13 @@ var _ = Describe("add_process_groups", func() {
 				group := fdbv1beta2.NewProcessGroupStatus(retainedID, fdbv1beta2.ProcessClassStorage, nil)
 				pvc, err := internal.GetPvc(cluster, group)
 				Expect(err).NotTo(HaveOccurred())
-				pvc.Annotations[pvcRetentionStateAnnotation] = retainedPVC
 				pvc.OwnerReferences = []metav1.OwnerReference{
 					*metav1.NewControllerRef(cluster, fdbv1beta2.SchemeGroupVersion.WithKind("FoundationDBCluster")),
 				}
 				pvc.Status.Phase = corev1.ClaimBound
 				Expect(k8sClient.Create(context.Background(), pvc)).To(Succeed())
+				group.UpdateCondition(fdbv1beta2.RetainPVCOnShrink, true)
+				Expect(removeProcessGroup(context.Background(), clusterReconciler, cluster, group)).To(Succeed())
 			})
 
 			It("reuses the retained process group rather than assigning a random ID", func() {

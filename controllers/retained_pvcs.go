@@ -13,6 +13,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
@@ -20,6 +21,7 @@ const (
 	pvcRetentionStateAnnotation = "netphys.v-sekai.org/pvc-retention-state"
 	retainedPVC                 = "retained"
 	quarantinedPVC              = "quarantined"
+	retainedPVCFinalizer        = "netphys.v-sekai.org/retain-pvc"
 )
 
 func retainPVCsOnRemoval(cluster *fdbv1beta2.FoundationDBCluster) (bool, error) {
@@ -32,6 +34,109 @@ func retainPVCsOnRemoval(cluster *fdbv1beta2.FoundationDBCluster) (bool, error) 
 		return false, fmt.Errorf("invalid %s annotation %q: %w", retainPVCsAnnotation, value, err)
 	}
 	return retain, nil
+}
+
+func retainedPVCRegistry(
+	ctx context.Context,
+	r *FoundationDBClusterReconciler,
+	cluster *fdbv1beta2.FoundationDBCluster,
+) (*corev1.ConfigMap, error) {
+	registry := &corev1.ConfigMap{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-retained-pvc-uids"}, registry)
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !metav1.IsControlledBy(registry, cluster) {
+		return nil, fmt.Errorf("retained PVC registry %s has incompatible ownership", registry.Name)
+	}
+	return registry, nil
+}
+
+func retainProcessGroupPVC(
+	ctx context.Context,
+	r *FoundationDBClusterReconciler,
+	cluster *fdbv1beta2.FoundationDBCluster,
+	group *fdbv1beta2.ProcessGroupStatus,
+) (bool, error) {
+	retain, err := retainPVCsOnRemoval(cluster)
+	if err != nil || retain || group.GetCondition(fdbv1beta2.RetainPVCOnShrink) != nil {
+		return retain || group.GetCondition(fdbv1beta2.RetainPVCOnShrink) != nil, err
+	}
+	registry, err := retainedPVCRegistry(ctx, r, cluster)
+	if err != nil {
+		return false, err
+	}
+	return registry != nil && registry.Data[string(group.ProcessGroupID)] != "", nil
+}
+
+func validateRetainedPVCIdentity(
+	cluster *fdbv1beta2.FoundationDBCluster,
+	pvc *corev1.PersistentVolumeClaim,
+) error {
+	if pvc.UID == "" || !metav1.IsControlledBy(pvc, cluster) {
+		return fmt.Errorf("PVC %s has no UID or has incompatible ownership", pvc.Name)
+	}
+	return nil
+}
+
+func recordRetainedPVC(
+	ctx context.Context,
+	r *FoundationDBClusterReconciler,
+	cluster *fdbv1beta2.FoundationDBCluster,
+	group *fdbv1beta2.ProcessGroupStatus,
+	pvc *corev1.PersistentVolumeClaim,
+) error {
+	if err := validateRetainedPVCIdentity(cluster, pvc); err != nil {
+		return err
+	}
+	if !controllerutil.ContainsFinalizer(pvc, retainedPVCFinalizer) {
+		return fmt.Errorf("PVC %s lacks its retention finalizer", pvc.Name)
+	}
+	registry, err := retainedPVCRegistry(ctx, r, cluster)
+	if err != nil {
+		return err
+	}
+	if registry == nil {
+		registry = &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cluster.Name + "-retained-pvc-uids",
+				Namespace: cluster.Namespace,
+				OwnerReferences: []metav1.OwnerReference{
+					*metav1.NewControllerRef(cluster, fdbv1beta2.SchemeGroupVersion.WithKind("FoundationDBCluster")),
+				},
+			},
+			Data: map[string]string{string(group.ProcessGroupID): string(pvc.UID)},
+		}
+		return r.Create(ctx, registry)
+	}
+	if registry.Data == nil {
+		registry.Data = map[string]string{}
+	}
+	previousUID, present := registry.Data[string(group.ProcessGroupID)]
+	if present && previousUID != string(pvc.UID) {
+		return fmt.Errorf("PVC %s does not match the recorded UID", pvc.Name)
+	}
+	if present {
+		return nil
+	}
+	registry.Data[string(group.ProcessGroupID)] = string(pvc.UID)
+	return r.Update(ctx, registry)
+}
+
+func validateRecordedPVC(registry *corev1.ConfigMap, cluster *fdbv1beta2.FoundationDBCluster, groupID fdbv1beta2.ProcessGroupID, pvc *corev1.PersistentVolumeClaim) error {
+	if registry == nil || registry.Data[string(groupID)] == "" {
+		return fmt.Errorf("PVC %s has no retained UID record", pvc.Name)
+	}
+	if registry.Data[string(groupID)] != string(pvc.UID) || !metav1.IsControlledBy(pvc, cluster) {
+		return fmt.Errorf("PVC %s does not match the recorded UID", pvc.Name)
+	}
+	if !pvc.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(pvc, retainedPVCFinalizer) {
+		return fmt.Errorf("PVC %s is deleting or lacks its retention finalizer", pvc.Name)
+	}
+	return nil
 }
 
 func retainedProcessGroups(
@@ -47,6 +152,11 @@ func retainedProcessGroups(
 	if err := r.List(ctx, pvcs, internal.GetPodListOptions(cluster, "", "")...); err != nil {
 		return nil, err
 	}
+	registry, err := retainedPVCRegistry(ctx, r, cluster)
+	if err != nil {
+		return nil, err
+	}
+	foundRecords := make(map[string]bool)
 	pods := &corev1.PodList{}
 	if reuse {
 		if err := r.List(ctx, pods, client.InNamespace(cluster.Namespace)); err != nil {
@@ -71,6 +181,30 @@ func retainedProcessGroups(
 		if id != expectedID || pvc.Name != group.GetPvcName(cluster) || !metav1.IsControlledBy(&pvc, cluster) {
 			return nil, fmt.Errorf("retained PVC %s has incompatible identity or ownership", pvc.Name)
 		}
+		recorded := registry != nil && registry.Data[string(id)] != ""
+		if !recorded {
+			pendingRemoval := false
+			for _, activeGroup := range cluster.Status.ProcessGroups {
+				if activeGroup.ProcessGroupID == id && activeGroup.IsMarkedForRemoval() {
+					pendingRemoval = true
+					break
+				}
+			}
+			if pendingRemoval {
+				if !pvc.DeletionTimestamp.IsZero() {
+					return nil, fmt.Errorf("retained PVC %s is already being deleted", pvc.Name)
+				}
+				if usedIDs[processClass] == nil {
+					usedIDs[processClass] = map[int]bool{}
+				}
+				usedIDs[processClass][number] = true
+				continue
+			}
+		}
+		if err := validateRecordedPVC(registry, cluster, id, &pvc); err != nil {
+			return nil, err
+		}
+		foundRecords[string(id)] = true
 		if usedIDs[processClass] == nil {
 			usedIDs[processClass] = map[int]bool{}
 		}
@@ -123,6 +257,23 @@ func retainedProcessGroups(
 			}
 		}
 		candidates[processClass] = append(candidates[processClass], id)
+	}
+	if registry != nil {
+		for groupID := range registry.Data {
+			if !foundRecords[groupID] {
+				active := false
+				for _, group := range cluster.Status.ProcessGroups {
+					if string(group.ProcessGroupID) == groupID {
+						active = true
+						break
+					}
+				}
+				if active {
+					continue
+				}
+				return nil, fmt.Errorf("recorded retained PVC for process group %s is missing or unmarked", groupID)
+			}
+		}
 	}
 	return candidates, nil
 }

@@ -22,6 +22,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/go-logr/logr"
 
@@ -44,6 +45,10 @@ func (a addPVCs) reconcile(
 	_ *fdbv1beta2.FoundationDBStatus,
 	logger logr.Logger,
 ) *requeue {
+	registry, err := retainedPVCRegistry(ctx, r, cluster)
+	if err != nil {
+		return &requeue{curError: err}
+	}
 	for _, processGroup := range cluster.Status.ProcessGroups {
 		if processGroup.IsMarkedForRemoval() && processGroup.IsExcluded() {
 			continue
@@ -60,6 +65,10 @@ func (a addPVCs) reconcile(
 		existingPVC := &corev1.PersistentVolumeClaim{}
 
 		err = r.Get(ctx, client.ObjectKey{Namespace: pvc.Namespace, Name: pvc.Name}, existingPVC)
+		recorded := registry != nil && registry.Data[string(processGroup.ProcessGroupID)] != ""
+		if recorded && k8serrors.IsNotFound(err) {
+			return &requeue{curError: fmt.Errorf("recorded retained PVC %s is missing", pvc.Name), delayedRequeue: true}
+		}
 		if err != nil {
 			if !k8serrors.IsNotFound(err) {
 				return &requeue{curError: err, delayedRequeue: true}
@@ -71,6 +80,13 @@ func (a addPVCs) reconcile(
 			err = r.Create(ctx, pvc)
 			if err != nil {
 				return &requeue{curError: err, delayedRequeue: true}
+			}
+		} else if recorded {
+			if err := validateRecordedPVC(registry, cluster, processGroup.ProcessGroupID, existingPVC); err != nil {
+				return &requeue{curError: err, delayedRequeue: true}
+			}
+			if existingPVC.Annotations[pvcRetentionStateAnnotation] != retainedPVC {
+				return &requeue{curError: fmt.Errorf("recorded PVC %s is not eligible for reuse", existingPVC.Name), delayedRequeue: true}
 			}
 		}
 	}

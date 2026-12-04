@@ -17,11 +17,22 @@ of each removed process group. A six-to-one test was stopped before PVC
 deletion; all six PVCs were retained and the cluster was restored to healthy
 triple replication. Preserving and reusing those volumes requires further work.
 
+The fork's opt-in retention code is experimental and has not passed live scale
+tests. It records PVC identities in a cluster-owned ConfigMap and adds a
+retention finalizer. The finalizer is persisted before registering the PVC UID;
+if registration fails, the Pod remains and retries reserve the process-group
+ID without offering the claim for reuse. Disabling the option does not release
+protected claims.
+Do not delete the registry, remove the finalizers, or return a cluster with
+retained claims to the upstream operator as a rollback shortcut.
+
 The published frontend accepts `gw`, `disc`, `cert`, `zone` and `route` query
 parameters. Its current owner discovery expects per-owner HTTPS hash endpoints;
 the local netphys discovery listener is plain HTTP. Browser access therefore
 still requires HTTPS discovery, UDP forwarding and frontend compatibility
-testing.
+testing. A real browser load of the published page rendered, but its default
+`https://cube-sandbox.fly.dev/owner`, `/cert-hash` and `/zone` requests failed
+with `ERR_NAME_NOT_RESOLVED`; shared-state and routing behavior were not tested.
 
 These commands run in WSL from the operator checkout. `kubectl.exe` is the
 Docker Desktop executable; adjust its location for your Windows account.
